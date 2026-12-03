@@ -64,14 +64,14 @@ certbot_domains_match_lineage() {
 }
 
 private_group_is_owned_by_user() {
-  local username="$1" primary_gid="$2" group_record="$3" passwd_file="${4:-/etc/passwd}"
+  local username="$1" primary_gid="$2" group_record="$3" passwd_file="${4:-/etc/passwd}" operator="${5:-}"
   local group_name group_pass group_gid members member other_primary
   IFS=: read -r group_name group_pass group_gid members <<< "$group_record"
   [[ "$group_name" == "$username" && "$group_gid" == "$primary_gid" ]] || return 1
   other_primary=$(awk -F: -v gid="$primary_gid" -v user="$username" '$4 == gid && $1 != user { print $1 }' "$passwd_file") || return 1
   [[ -z "$other_primary" ]] || return 1
   IFS=, read -r -a group_members <<< "$members"
-  for member in "${group_members[@]}"; do [[ -z "$member" || "$member" == "$username" ]] || return 1; done
+  for member in "${group_members[@]}"; do [[ -z "$member" || "$member" == "$username" || "$member" == "$operator" ]] || return 1; done
 }
 
 likely_apex_domain() {

@@ -100,7 +100,7 @@ if id "$vhost_name" >/dev/null 2>&1; then
   [[ "$account_home" == "$webroot" && "$account_shell" == /bin/false && "$account_gecos" == "Created by prepare_vhost.sh" ]] || { echo "Account identity does not match this script's mapped vhost; refusing removal." >&2; exit 1; }
   id -nG "$vhost_name" | tr ' ' '\n' | grep -qx sftponly || { echo "Mapped account is not an SFTP vhost account; refusing removal." >&2; exit 1; }
   group_record=$(getent group "$vhost_name" || true)
-  [[ -n "$group_record" ]] && private_group_is_owned_by_user "$vhost_name" "$account_primary_gid" "$group_record" /etc/passwd && private_group_removable=true
+  [[ -n "$group_record" ]] && private_group_is_owned_by_user "$vhost_name" "$account_primary_gid" "$group_record" /etc/passwd roman && private_group_removable=true
 fi
 if [[ -e "$credentials_file" || -L "$credentials_file" ]]; then
   [[ -f "$credentials_file" && ! -L "$credentials_file" ]] || { echo "Refusing non-regular credentials file: $credentials_file" >&2; exit 1; }

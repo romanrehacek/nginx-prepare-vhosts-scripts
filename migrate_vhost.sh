@@ -73,7 +73,7 @@ valid_vhost_domain "$domain" || die "Invalid domain name: $domain"
 [[ "$source_host" =~ ^[A-Za-z0-9.-]+$ && "$source_user" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || die "Invalid source host or user."
 [[ "$source_port" =~ ^[0-9]{1,5}$ ]] && ((10#$source_port > 0 && 10#$source_port < 65536)) || die "Invalid SSH port."
 valid_path "$ssh_key" || die "SSH key path must be absolute and cannot contain '..'."
-for cmd in ssh rsync perl awk sed grep df stat realpath mktemp cp mv chmod chown tar gzip find date cut head mountpoint; do command -v "$cmd" >/dev/null || die "Required command missing: $cmd"; done
+for cmd in ssh rsync perl awk sed grep df stat realpath mktemp cp mv chmod chown tar gzip find date cut head mountpoint getent id; do command -v "$cmd" >/dev/null || die "Required command missing: $cmd"; done
 db_client=$(command -v mariadb || command -v mysql) || die "MariaDB/MySQL client is required."
 db_dump=$(command -v mariadb-dump || command -v mysqldump) || die "MariaDB/MySQL dump client is required."
 [[ -f "$ssh_key" && -r "$ssh_key" ]] || die "SSH key is missing or unreadable: $ssh_key"
@@ -144,6 +144,22 @@ dest_db_host=$(get_record_value 'Database host' "$vhost_file") || die "Vhost rec
 [[ "$(realpath "$dest_webroot")" == "$dest_webroot" ]] || die "Destination webroot resolves through a symlink; refusing migration."
 [[ "$dest_db" =~ ^[A-Za-z0-9_]+$ && "$dest_db_user" =~ ^[A-Za-z0-9_]+$ ]] || die "Unsafe destination database identifier in vhost record."
 [[ "$dest_db_host" == localhost ]] || die "Only local destination MariaDB is supported."
+dest_file_user=$(get_record_value 'SFTP username' "$vhost_file") || die "Vhost record is missing SFTP username."
+[[ "$dest_file_user" =~ ^[a-z][a-z0-9_]{0,31}$ ]] || die "Unsafe SFTP username in vhost record."
+dest_file_owner=$(stat -c '%U' "$dest_webroot") || die "Could not inspect destination webroot owner."
+dest_file_group=$(stat -c '%G' "$dest_webroot") || die "Could not inspect destination webroot group."
+getent passwd "$dest_file_user" >/dev/null || die "Destination vhost account does not exist: $dest_file_user"
+getent group "$dest_file_group" >/dev/null || die "Destination webroot group does not exist: $dest_file_group"
+if [[ "$dest_file_group" == sftponly ]]; then
+  permission_model=legacy
+elif [[ "$dest_file_group" == "$dest_file_user" && "$(id -gn "$dest_file_user")" == "$dest_file_user" ]]; then
+  [[ "$dest_file_owner" == "$dest_file_user" ]] || die "Private-group webroot owner does not match its vhost account."
+  permission_model=private
+  command -v setfacl >/dev/null || die "setfacl is required to preserve private-group inheritance during migration."
+else
+  die "Destination webroot must use sftponly or the vhost account's private primary group."
+fi
+printf 'Destination permissions: %s (%s:%s)\n' "$permission_model" "$dest_file_owner" "$dest_file_group"
 
 state_dir=/var/lib/nginx-prepare-vhosts/migrations
 mkdir -p "$state_dir"; chmod 700 "$(dirname "$state_dir")" "$state_dir"
@@ -168,7 +184,7 @@ if [[ "$resume" != true ]] || ! has_step files; then
     echo "Destination backup: $backup"
   fi
   confirm "Transfer WordPress files from $remote:$old_root to $dest_webroot?"
-  LC_ALL=C rsync -ah --no-inc-recursive --info=flist2,progress2,name0 -e "ssh -p $source_port -i $ssh_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts" "$remote:$old_root/" "$dest_webroot/" | perl -e '
+  LC_ALL=C rsync -ah --no-owner --no-group --no-inc-recursive --info=flist2,progress2,name0 -e "ssh -p $source_port -i $ssh_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts" "$remote:$old_root/" "$dest_webroot/" | perl -e '
     use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
     $| = 1;
     my $pending = "";
@@ -215,9 +231,14 @@ if [[ "$resume" != true ]] || ! has_step files; then
     print $pending;
   ' "$source_size" || die "File transfer failed."
   printf '\nFile transfer complete.\n\n'
-  chown -R "$(get_record_value 'SFTP username' "$vhost_file"):sftponly" "$dest_webroot"
+  chown -R "$dest_file_user:$dest_file_group" "$dest_webroot"
   find "$dest_webroot" -type d -exec chmod 2775 {} +
   find "$dest_webroot" -type f -exec chmod 0664 {} +
+  if [[ "$permission_model" == private ]]; then
+    find "$dest_webroot" -type d -exec setfacl -m d:u::rwx,d:g::rwx,d:o::r-x -- {} + || die "Could not set inherited permissions on imported directories."
+    [[ -f "$dest_webroot/wp-config.php" && ! -L "$dest_webroot/wp-config.php" ]] || die "wp-config.php is not a regular file."
+    chmod 0660 -- "$dest_webroot/wp-config.php" || die "Could not restrict wp-config.php permissions."
+  fi
   mark_step files
 fi
 
