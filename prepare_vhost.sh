@@ -109,7 +109,9 @@ fi
 ! getent group "$vhost_name" >/dev/null || { echo "Refusing existing group: $vhost_name" >&2; exit 1; }
 [[ ! -e "/home/$vhost_name" && ! -L "/home/$vhost_name" ]] || { echo "Refusing existing account home directory: /home/$vhost_name" >&2; exit 1; }
 getent group sftponly >/dev/null || command -v groupadd >/dev/null || { echo "groupadd is required" >&2; exit 1; }
-for cmd in adduser usermod userdel groupadd groupdel gpasswd chpasswd mysql openssl nginx systemctl sed mktemp ln awk grep realpath stat; do command -v "$cmd" >/dev/null || { echo "Required command missing: $cmd" >&2; exit 1; }; done
+for cmd in adduser usermod userdel groupadd groupdel gpasswd chpasswd mysql openssl nginx systemctl sed mktemp ln awk grep realpath stat setfacl getent id; do command -v "$cmd" >/dev/null || { echo "Required command missing: $cmd" >&2; exit 1; }; done
+id roman >/dev/null 2>&1 || { echo "Required account roman does not exist." >&2; exit 1; }
+id www-data >/dev/null 2>&1 || { echo "Required account www-data does not exist." >&2; exit 1; }
 [[ -d /root ]] || exit 1
 mysql -N -B -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$db_name';" | grep -qx 0 || { echo "Refusing existing database: $db_name (or MySQL query failed)" >&2; exit 1; }
 mysql -N -B -e "SELECT COUNT(*) FROM mysql.user WHERE User='$db_user' AND Host='localhost';" | grep -qx 0 || { echo "Refusing existing database user: $db_user (or MySQL query failed)" >&2; exit 1; }
@@ -137,7 +139,7 @@ fi
 mkdir -p "$VHOSTS_DIR" || { echo "Could not create credentials directory: $VHOSTS_DIR" >&2; exit 1; }
 chmod 700 "$VHOSTS_DIR" || { echo "Could not secure credentials directory: $VHOSTS_DIR" >&2; exit 1; }
 
-user_created=false group_created=false private_group_created=false webroot_created=false db_created=false db_user_created=false config_created=false www_group_added=false credentials_created=false pool_created=false
+user_created=false group_created=false private_group_created=false roman_group_added=false webroot_created=false db_created=false db_user_created=false config_created=false www_group_added=false credentials_created=false pool_created=false
 tmp_config= tmp_credentials= tmp_pool=
 vhost_pass=$(openssl rand -base64 12); db_pass=$(openssl rand -base64 12)
 rollback() {
@@ -165,6 +167,7 @@ rollback() {
     userdel "$vhost_name" 2>/dev/null || true
   fi
   [[ "$www_group_added" == true ]] && gpasswd -d www-data sftponly >/dev/null 2>&1
+  [[ "$roman_group_added" == true ]] && gpasswd -d roman "$vhost_name" >/dev/null 2>&1
   [[ "$private_group_created" == true ]] && groupdel "$vhost_name" 2>/dev/null
   [[ "$group_created" == true ]] && groupdel sftponly 2>/dev/null
   nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
@@ -177,6 +180,10 @@ fail() { echo "ERROR: $*" >&2; rollback; }
 if ! getent group sftponly >/dev/null; then groupadd sftponly || fail "Failed to create sftponly group"; group_created=true; fi
 groupadd "$vhost_name" || fail "Failed to create private group"
 private_group_created=true
+if ! id -nG roman | tr ' ' '\n' | grep -qx "$vhost_name"; then
+  usermod -aG "$vhost_name" roman || fail "Failed to add roman to the vhost group"
+  roman_group_added=true
+fi
 adduser --no-create-home --shell /bin/false --ingroup "$vhost_name" --force-badname --disabled-password --gecos "Created by prepare_vhost.sh" "$vhost_name" || fail "Failed to create account"
 user_created=true
 echo "$vhost_name:$vhost_pass" | chpasswd || fail "Failed to set account password"
@@ -186,10 +193,12 @@ if ! id -nG www-data | tr ' ' '\n' | grep -qx sftponly; then usermod -aG sftponl
 mkdir -- "$webroot" || fail "Could not atomically create webroot"
 webroot_created=true
 mkdir "$webroot/public_html" "$webroot/logs" || fail "Failed to create domain directories"
-chmod 775 "$webroot/public_html" "$webroot/logs" || fail "Failed to set directory permissions"
-chown "$vhost_name:sftponly" "$webroot/public_html" "$webroot/logs" || fail "Failed to set directory ownership"
-chmod g+s "$webroot/public_html" || fail "Failed to set SGID bit"
-chmod 755 "$webroot" && chown root:root "$webroot" || fail "Failed to set webroot ownership"
+chown "$vhost_name:$vhost_name" "$webroot/public_html" "$webroot/logs" || fail "Failed to set directory ownership"
+chmod 2775 "$webroot/public_html" "$webroot/logs" || fail "Failed to set directory permissions"
+setfacl -m d:u::rwx,d:g::rwx,d:m::rwx,d:o::r-x "$webroot/public_html" "$webroot/logs" || fail "Failed to set inherited group permissions"
+chown "root:$vhost_name" "$webroot" || fail "Failed to set webroot ownership"
+chmod 0750 "$webroot" || fail "Failed to restrict webroot permissions"
+setfacl -m u:www-data:--x "$webroot" || fail "Failed to grant Nginx webroot traversal"
 
 mysql -e "CREATE DATABASE \`$db_name\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" || fail "Failed to create database"
 db_created=true
@@ -198,12 +207,30 @@ db_user_created=true
 mysql -e "GRANT ALL PRIVILEGES ON \`$db_name\`.* TO '$db_user'@'localhost'; FLUSH PRIVILEGES;" || fail "Failed to grant database privileges"
 
 tmp_pool=$(mktemp "$pool_dir/.vhost-pool.XXXXXX") || fail "Could not create temporary pool config"
-awk -v domain="$domain" -v socket="$pool_socket" '
+awk -v domain="$domain" -v name="$vhost_name" -v socket="$pool_socket" '
   /^[[:space:]]*\[www\]/ { print "; Managed vhost pool: " domain; print "[" domain "]"; next }
-  /^[[:space:]]*(listen|pm|pm\.max_children|pm\.process_idle_timeout)[[:space:]]*=/ { next }
+  /^[[:space:]]*(user|group|listen([.](owner|group|mode|acl_users|acl_groups))?|pm|pm\.max_children|pm\.process_idle_timeout)[[:space:]]*=/ { next }
   { print }
-  END { print "listen = " socket; print "pm = ondemand"; print "pm.max_children = 2"; print "pm.process_idle_timeout = 10s" }
+  END {
+    print "user = " name
+    print "group = " name
+    print "listen = " socket
+    print "listen.owner = www-data"
+    print "listen.group = www-data"
+    print "listen.mode = 0660"
+    print "pm = ondemand"
+    print "pm.max_children = 2"
+    print "pm.process_idle_timeout = 10s"
+  }
 ' "$pool_template" > "$tmp_pool" || fail "Could not render PHP-FPM pool"
+grep -Fxq "[$domain]" "$tmp_pool" && \
+  grep -Fxq "user = $vhost_name" "$tmp_pool" && \
+  grep -Fxq "group = $vhost_name" "$tmp_pool" && \
+  grep -Fxq "listen = $pool_socket" "$tmp_pool" && \
+  grep -Fxq 'listen.owner = www-data' "$tmp_pool" && \
+  grep -Fxq 'listen.group = www-data' "$tmp_pool" && \
+  grep -Fxq 'listen.mode = 0660' "$tmp_pool" && \
+  ! grep -Eq '^[[:space:]]*listen\.acl_(users|groups)[[:space:]]*=' "$tmp_pool" || fail "Rendered PHP-FPM pool does not have the required domain identity and socket access"
 chmod 644 "$tmp_pool" || fail "Could not set PHP-FPM pool permissions"
 ln -- "$tmp_pool" "$pool_file" || fail "Could not atomically install PHP-FPM pool"
 pool_created=true
@@ -215,6 +242,7 @@ for ((attempt = 0; attempt < 50; attempt++)); do
   sleep 0.2
 done
 [[ -S "$pool_socket" ]] || fail "PHP-FPM socket was not created: $pool_socket"
+[[ "$(stat -c '%U:%G:%a' "$pool_socket")" == 'www-data:www-data:660' ]] || fail "PHP-FPM socket ownership or permissions are incorrect"
 tmp_config=$(mktemp "$NGINX_CONFIG_DIR/.${vhost_name}.XXXXXX")
 sed -e "s|__DOMAIN__|$domain|g" -e "s|__VHOST_NAME__|$vhost_name|g" -e "s|__WWW_DOMAIN__|$www_server_name|g" -e "s|__VHOSTS_BASE_DIR__|$VHOSTS_BASE_DIR|g" -e "s|__PHP_FPM_SOCKET__|$pool_socket|g" "$template_file" > "$tmp_config" || fail "Failed to render Nginx config"
 ln -- "$tmp_config" "$nginx_config" || fail "Could not atomically install Nginx config"

@@ -7,6 +7,8 @@ Bash scripts for creating and removing Nginx virtual hosts on Ubuntu/Debian serv
 - `prepare_vhost.sh` creates a vhost, SFTP account, MySQL database/user, Nginx config, and (when DNS is ready) SSL certificates.
 - `remove_vhost.sh` removes those resources for a domain.
 - `migrate_vhost.sh` migrates a WordPress site from the configured old server into a provisioned vhost.
+- `migrate_vhost_permissions.sh` rolls out per-domain file permissions and PHP-FPM accounts to existing vhosts.
+- `assign_vhost_groups.sh` adds a selected local account to the verified private groups of existing vhosts.
 - `migration_state.sh` validates and updates root-private migration resume state.
 - `template.conf` is the Nginx server-block template.
 - `vhost_config.sh` safely reads the local configuration shared by both scripts.
@@ -46,13 +48,39 @@ The base directory is the parent of each domain directory. With the example abov
 
 Use only the documented `KEY=VALUE` lines. Values must not be quoted and must not contain spaces or inline comments. The loader validates the values and treats the file as data; it never evaluates shell commands. Unknown or malformed settings make the scripts stop before changing the server. `.env` is ignored by Git; commit `.env.example`, never the local `.env`. Do not store passwords or other secrets in it.
 
-The PHP-FPM setting selects the installed FPM version. New vhosts get a domain-named pool in `/etc/php/<version>/fpm/pool.d/` and a socket at `/run/php/php<version>-fpm-<domain>.sock`. The Nginx config directory remains `/etc/nginx/conf.d`. The existing `www.conf` is used as a template, retaining its pool settings except the pool name, listen address and process manager limits. The new pool uses `ondemand`, `pm.max_children = 2` and `pm.process_idle_timeout = 10s`. The script checks both configurations, reloads PHP-FPM and Nginx, and removes the newly created pool on provisioning failure. Long domains whose Unix socket path exceeds 107 bytes are rejected.
+The PHP-FPM setting selects the installed FPM version. New vhosts get a domain-named pool in `/etc/php/<version>/fpm/pool.d/` and a socket at `/run/php/php<version>-fpm-<domain>.sock`. The workers run under the domain account and its private group. Nginx connects as `www-data` through a socket with mode `0660`. The existing `www.conf` supplies the other pool settings. The new pool uses `ondemand`, `pm.max_children = 2` and `pm.process_idle_timeout = 10s`. The script tests and reloads PHP-FPM and Nginx and rolls back a newly created pool on provisioning failure. Unix socket paths longer than 107 bytes are rejected.
+
+The domain root is `0750 root:<domain-group>` with a traversal ACL for `www-data`. The webroot and logs directories belong to the domain account and group. Setgid and default ACLs in the webroot let regular new files and directories inherit the domain group and normally get modes `0664` and `2775`. Provisioning adds the local account `roman` to the domain group. Open a new login session to use the membership.
+
+To grant another local account access to the existing domain groups, run `sudo bash ./assign_vhost_groups.sh`, select the account, and review the groups before confirming. Reopen that account's session or restart its service to load the new memberships.
 
 Each pool has its own child limit: two children per pool is not a server-wide limit. Monitor available RAM, swap and FPM logs; increase server memory or reduce pool limits when concurrency warrants it. `ondemand` workers appear only after requests and exit after the idle timeout.
 
 Vhost removal handles pools marked as managed by `prepare_vhost.sh`. Review manually created pools separately before removing them. Keep any pool used by another vhost.
 
 ### Moving an existing vhost to a separate PHP-FPM pool
+
+For the permissions rollout on the development server, run the plan first, then apply it in one batch:
+
+```bash
+sudo ./migrate_vhost_permissions.sh
+sudo ./migrate_vhost_permissions.sh --apply
+```
+
+To inspect or apply changes for Kramareliving alone:
+
+```bash
+sudo ./migrate_vhost_permissions.sh --domain beta.kramareliving.sjbdigital.dev
+sudo ./migrate_vhost_permissions.sh --domain beta.kramareliving.sjbdigital.dev --apply
+```
+
+In this targeted run the script permits the theme's `node_modules/.bin` symlinks when they resolve to regular files inside the same `node_modules` directory. It leaves the symlinks in place.
+
+Run the batch from a checkout whose `.env` points to the mounted domain directory and the installed PHP-FPM version. The script adds `roman` to the eligible vhost groups and skips `beta.ngx.sjbdigital.dev`, `beta.stkok-crm.sjbdigital.dev`, and `beta.labdoor.sjbdigital.dev`. It uses existing domain-specific sockets where available and creates a dedicated pool for eligible vhosts still using the shared `www` socket. The shared pool stays active. SFTP configuration and `nexa` are outside this rollout. Open a new login session for `roman` to pick up the new memberships.
+
+The batch requires the `acl` package for `getfacl` and `setfacl`. Review the plan before applying it, including any sites skipped with an explanation. The batch processes one site at a time and prints its backup path. A failed change triggers rollback for that site and stops the batch. Previously completed sites stay migrated.
+
+#### Manual pool migration
 
 Perform this for one domain at a time. The example applies to Debian's PHP 8.4 configuration shown in the server inventory; inspect `www.conf` and any included files first. Keep the shared `www` pool active. Backups below are outside the PHP-FPM pool directory and are not loaded by either service. Replace the domain only after verifying its Nginx config contains exactly the shared socket shown below.
 
@@ -203,6 +231,7 @@ The script asks for the domain and requires typing `YES` after its read-only che
 - Ubuntu/Debian
 - Nginx with `/etc/nginx/conf.d` included
 - PHP-FPM matching `PHP_FPM_VERSION`
+- The `acl` package and the local account `roman` for vhost provisioning
 - MySQL/MariaDB (required)
 - Certbot and `dig` (required unless using `--skip-ssl`)
 - OpenSSH server with SFTP
