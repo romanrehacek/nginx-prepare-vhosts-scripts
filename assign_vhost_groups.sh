@@ -125,8 +125,14 @@ done
 
 group_list=$(IFS=,; printf '%s' "${vhost_groups[*]}")
 printf '\nAccount %s will be added to all %d listed domain groups.\n' "$selected_account" "${#vhost_groups[@]}"
-read -r -p 'Type YES to apply these group changes: ' confirmation || exit 1
-[[ "$confirmation" == YES ]] || { echo "No changes made."; exit 0; }
+while true; do
+  read -r -p 'Apply these group changes? [y/N] ' confirmation || exit 1
+  case "$confirmation" in
+    y|Y) break ;;
+    ''|n|N) echo "No changes made."; exit 0 ;;
+    *) echo "Enter y or n." ;;
+  esac
+done
 
 # Re-check the selected account, mapped domains, and private groups before apply.
 getent passwd "$selected_account" >/dev/null || { echo "Account disappeared before apply: $selected_account" >&2; exit 1; }
